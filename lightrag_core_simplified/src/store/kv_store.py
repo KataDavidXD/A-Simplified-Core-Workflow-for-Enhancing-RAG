@@ -32,8 +32,8 @@ def _merge_text(current, incoming):
 
 
 class KVStore:
-    def __init__(self):
-        self.path = "./exp_data/kv.json"
+    def __init__(self, base_dir="./exp_data"):
+        self.path = f"{base_dir}/kv.json"
         self.data = load(self.path) or []
         self.index = {}
 

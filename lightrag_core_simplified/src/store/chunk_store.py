@@ -15,8 +15,8 @@ def _ordered_union(left, right):
 
 
 class ChunkStore:
-    def __init__(self):
-        self.path = "./exp_data/chunks.json"
+    def __init__(self, base_dir="./exp_data"):
+        self.path = f"{base_dir}/chunks.json"
         self.data = load(self.path) or {}
 
     def get(self, chunk_id):

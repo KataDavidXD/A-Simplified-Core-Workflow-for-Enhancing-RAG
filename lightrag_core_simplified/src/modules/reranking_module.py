@@ -1,27 +1,33 @@
-"""Context compression as reranking.
+"""REMOVED -- legacy chunk vector enrichment as post-retrieval.
 
-Separated from retrieval_module to conform to the rag_contracts Reranking protocol.
+This module is no longer reached by any active pipeline.  The current
+"mix"-mode chunk VDB search is implemented by
+``lightrag_langgraph.adapters.LightRAGVectorEnrich`` (PostRetrieval),
+which manages its own cache via ``ominirag_wtb.vdb_cache`` and uses
+``numpy.ndarray`` float32 matrices instead of Python ``list[float]``
+(8x more compact, with FIFO eviction).
+
+The function bodies have been intentionally replaced with a hard
+``RuntimeError``: importing the module still works (so legacy scripts
+that only inspect it do not crash at import time), but invoking
+:func:`run` or :func:`score_vectors` fails loudly with a clear
+migration message.
 """
 
-from ..llm import get_llm_client
-from ..prompt_templates import CONTEXT_COMPRESSION_PROMPT
+
+_REMOVED_MSG = (
+    "lightrag_core_simplified.src.modules.reranking_module is REMOVED. "
+    "Use lightrag_langgraph.adapters.LightRAGVectorEnrich instead "
+    "(backed by ominirag_wtb.vdb_cache).  This call is a bug: nothing in "
+    "the active pipeline should reach this function."
+)
 
 
-def compress_context(config, client, query, context):
-    prompt = CONTEXT_COMPRESSION_PROMPT.format(
-        query=query,
-        context=context,
-    )
-
-    res = client.chat.completions.create(
-        model=config.llm_model,
-        messages=[{"role": "user", "content": prompt}],
-    )
-
-    return res.choices[0].message.content
+def score_vectors(query_vec, vectors):  # noqa: D401  -- intentional stub
+    """REMOVED -- raises ``RuntimeError`` on invocation."""
+    raise RuntimeError(_REMOVED_MSG)
 
 
-def run(config, query, raw_context):
-    """Compress structured retrieval context into a focused evidence brief."""
-    client = get_llm_client(config)
-    return compress_context(config, client, query, raw_context)
+def run(config, query, top_k=8):  # noqa: D401  -- intentional stub
+    """REMOVED -- raises ``RuntimeError`` on invocation."""
+    raise RuntimeError(_REMOVED_MSG)

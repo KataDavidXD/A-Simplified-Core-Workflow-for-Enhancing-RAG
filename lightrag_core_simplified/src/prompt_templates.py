@@ -142,7 +142,7 @@ The answer must integrate relevant facts from the Knowledge Graph Data, Supporti
 ---Instructions---
 
 1. Carefully determine the user's exact information need and the likely sub-questions behind it.
-2. Scrutinize the Context, especially the Knowledge Graph Data, Supporting Facts, Document Chunks, and Compressed Reasoning Notes.
+2. Scrutinize the Context, especially the Knowledge Graph Data, Supporting Facts, and Document Chunks.
 3. Start with a direct answer in the first paragraph.
 4. Then cover all major relevant aspects needed for a complete answer, not just the single most obvious point.
 5. Prefer concrete facts, named entities, explicit relationships, and document-grounded details.

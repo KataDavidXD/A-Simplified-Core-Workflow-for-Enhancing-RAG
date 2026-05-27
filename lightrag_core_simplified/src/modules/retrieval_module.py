@@ -8,6 +8,8 @@ query_module, reranking_module, and generation_module respectively.
 import json
 import math
 
+import numpy as np
+
 from ..store.chunk_store import ChunkStore
 from ..store.graph_store import GraphStore
 from ..store.kv_store import KVStore
@@ -16,40 +18,55 @@ from ..utils.json_file import save
 
 from . import query_module, reranking_module, generation_module
 
+_chunk_store_cache: dict[str, ChunkStore] = {}
+_kv_store_cache: dict[str, KVStore] = {}
+_graph_store_cache: dict[str, GraphStore] = {}
+
+
+def _get_chunk_store(base_dir: str) -> ChunkStore:
+    if base_dir not in _chunk_store_cache:
+        _chunk_store_cache[base_dir] = ChunkStore(base_dir=base_dir)
+    return _chunk_store_cache[base_dir]
+
+
+def _get_kv_store(base_dir: str) -> KVStore:
+    if base_dir not in _kv_store_cache:
+        _kv_store_cache[base_dir] = KVStore(base_dir=base_dir)
+    return _kv_store_cache[base_dir]
+
+
+def _get_graph_store(base_dir: str) -> GraphStore:
+    if base_dir not in _graph_store_cache:
+        _graph_store_cache[base_dir] = GraphStore(base_dir=base_dir)
+    return _graph_store_cache[base_dir]
+
 
 # ---------- vector math helpers ----------
 
-def cos(a, b):
-    if len(a) != len(b):
-        return None
-    denom = np_l2(a) * np_l2(b)
-    if denom == 0:
-        return 0.0
-    return dot(a, b) / denom
-
-
-def dot(a, b):
-    return sum(x * y for x, y in zip(a, b))
-
-
-def np_l2(vec):
-    return math.sqrt(sum(x * x for x in vec))
-
-
 def score_vectors(query_vec, vectors):
-    query_dim = len(query_vec)
-    scores = []
-    for key, value in vectors.items():
-        if not value:
-            continue
-        if len(value) != query_dim:
-            continue
-        sim = cos(query_vec, value)
-        if sim is None:
-            continue
-        scores.append((key, sim))
-    scores.sort(key=lambda item: item[1], reverse=True)
-    return scores
+    """Batch cosine similarity using numpy for speed."""
+    if not vectors:
+        return []
+    keys = list(vectors.keys())
+    dim = len(query_vec)
+    valid_keys = []
+    valid_vecs = []
+    for k in keys:
+        v = vectors[k]
+        if v and len(v) == dim:
+            valid_keys.append(k)
+            valid_vecs.append(v)
+    if not valid_vecs:
+        return []
+    mat = np.array(valid_vecs, dtype=np.float32)
+    qvec = np.array(query_vec, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1)
+    qnorm = np.linalg.norm(qvec)
+    denom = norms * qnorm
+    denom[denom == 0] = 1.0
+    sims = mat @ qvec / denom
+    order = np.argsort(-sims)
+    return [(valid_keys[i], float(sims[i])) for i in order]
 
 
 def dedupe_scored_items(items, top_k):
@@ -79,15 +96,37 @@ def get_seed_nodes(top_relations):
     return nodes
 
 
+def _flatten_sep(values):
+    """Split ``<SEP>``-joined entries (LightRAG storage convention).
+
+    LightRAG persists multi-valued KG fields such as ``source_doc_ids`` /
+    ``source_chunk_ids`` as a single list element containing ``<SEP>``-
+    joined identifiers, e.g. ``["chunk-A<SEP>chunk-B<SEP>chunk-C"]``.
+    Downstream code expects a flat list ``["chunk-A", "chunk-B", "chunk-C"]``
+    so set intersections work; without this normalisation every
+    intersection check below returns the empty set and ``top_chunks``
+    falls through to an empty list, which silently masks retrieval as a
+    "the KG has no relevant chunks" answer.  Traced 2026-05-14.
+
+    Despite the misleading field name, the values are actually
+    ``chunk-*`` identifiers (LightRAG's "doc_id" is per-chunk in this
+    schema).  Treat the flattened output as chunk IDs.
+    """
+    flat = []
+    for v in values or []:
+        if isinstance(v, str) and "<SEP>" in v:
+            flat.extend(p for p in v.split("<SEP>") if p)
+        elif v:
+            flat.append(v)
+    return flat
+
+
 def get_seed_nodes_from_chunks(graph, chunk_store, top_chunks):
-    doc_ids = set()
-    for item in top_chunks:
-        chunk_id = item[0]
-        chunk = chunk_store.get(chunk_id) or {}
-        doc_ids.update(chunk.get("doc_ids", []))
+    chunk_ids_in_top = {item[0] for item in top_chunks}
     nodes = set()
     for node in graph.get("nodes", []):
-        if doc_ids.intersection(node.get("source_doc_ids", [])):
+        node_chunk_ids = set(_flatten_sep(node.get("source_doc_ids", [])))
+        if chunk_ids_in_top.intersection(node_chunk_ids):
             nodes.add(node["name"])
     return nodes
 
@@ -167,12 +206,12 @@ def select_kv_items(kv_items, subgraph, top_chunks, chunk_store, max_facts):
     doc_ids = set()
     for chunk_id in chunk_ids:
         chunk = chunk_store.get(chunk_id) or {}
-        doc_ids.update(chunk.get("doc_ids", []))
+        doc_ids.update(_flatten_sep(chunk.get("doc_ids", [])))
     selected = []
     for item in kv_items:
         keys = item.get("key", [])
-        item_chunk_ids = set(item.get("source_chunk_ids", []))
-        item_doc_ids = set(item.get("source_doc_ids", []))
+        item_chunk_ids = set(_flatten_sep(item.get("source_chunk_ids", [])))
+        item_doc_ids = set(_flatten_sep(item.get("source_doc_ids", [])))
         if item_chunk_ids.intersection(chunk_ids):
             selected.append(item)
         elif item_doc_ids.intersection(doc_ids):
@@ -185,34 +224,65 @@ def select_kv_items(kv_items, subgraph, top_chunks, chunk_store, max_facts):
 
 
 def collect_related_doc_ids(subgraph, top_entities, top_relations, chunk_store, top_chunks):
-    doc_ids = set()
+    """Collect ``chunk-*`` IDs related to the KG subgraph and top-k results.
+
+    Despite the legacy "doc_ids" name, every value returned by this
+    function is a chunk identifier (``chunk-...``).  The LightRAG store
+    persists multi-valued KG fields as ``<SEP>``-joined strings; we
+    flatten those before doing any set operation -- otherwise the
+    downstream filter in :func:`expand_chunks_with_graph_context`
+    always returns the empty list and the KG-path top_chunks are
+    silently empty.  Traced 2026-05-14.
+    """
+    chunk_ids = set()
     for node in subgraph.get("nodes", []):
-        doc_ids.update(node.get("source_doc_ids", []))
+        chunk_ids.update(_flatten_sep(node.get("source_doc_ids", [])))
     for edge in subgraph.get("edges", []):
-        doc_ids.update(edge.get("source_doc_ids", []))
+        chunk_ids.update(_flatten_sep(edge.get("source_doc_ids", [])))
     for entity_name, _ in top_entities:
         for node in subgraph.get("nodes", []):
             if node.get("name") == entity_name:
-                doc_ids.update(node.get("source_doc_ids", []))
+                chunk_ids.update(_flatten_sep(node.get("source_doc_ids", [])))
     relation_ids = {relation_id for relation_id, _ in top_relations}
     for edge in subgraph.get("edges", []):
         edge_id = f"{edge.get('source', '')}->{edge.get('target', '')}"
         if edge_id in relation_ids:
-            doc_ids.update(edge.get("source_doc_ids", []))
+            chunk_ids.update(_flatten_sep(edge.get("source_doc_ids", [])))
     for chunk_id, _ in top_chunks:
-        chunk = chunk_store.get(chunk_id) or {}
-        doc_ids.update(chunk.get("doc_ids", []))
-    return doc_ids
+        chunk_ids.add(chunk_id)
+    return chunk_ids
 
 
-def expand_chunks_with_graph_context(chunk_scores, chunk_store, doc_ids, top_k):
-    if not doc_ids:
+def expand_chunks_with_graph_context(chunk_scores, chunk_store, related_chunk_ids, top_k):
+    """Keep only ``chunk_scores`` rows whose ID belongs to the KG subgraph.
+
+    ``related_chunk_ids`` is the set produced by
+    :func:`collect_related_doc_ids` -- a set of ``chunk-*`` identifiers
+    after ``<SEP>`` flattening.  We compare directly against
+    ``chunk_id`` (the row key in ``chunk_scores``) rather than against
+    the chunk-level ``doc_ids`` field, because the LightRAG KG records
+    chunk-IDs in its ``source_doc_ids`` (the field name is a vestige
+    of an earlier two-tier doc/chunk schema that never materialised).
+
+    Design note (2026-05-14, post-architectural-audit):
+    A previous revision supplemented Pass 1 with direct top-k cosine
+    chunks (Pass 2) when KG linkage was sparse.  That conflated the
+    paper's ``hybrid`` mode (this function) with the ``mix`` mode
+    (``hybrid`` + naive top-k, implemented as ``lightrag_graph`` +
+    ``lightrag_vector_enrich`` post-retrieval) and destroyed the
+    AG-UCT discrimination signal between the two modes.  Reverted so
+    KG-filter is the defining characteristic of ``lightrag_graph``
+    again: pure-KG retrieval is honestly limited when the KG cannot
+    surface chunks for a given query, and AG-UCT learns to prefer
+    ``mix`` (KG + vector_enrich) over ``hybrid`` (KG-only) via the
+    observed reward signal -- which is exactly what the paper claims
+    and what the search is meant to verify.
+    """
+    if not related_chunk_ids:
         return []
     expanded = []
     for chunk_id, score in chunk_scores:
-        chunk = chunk_store.get(chunk_id) or {}
-        chunk_doc_ids = set(chunk.get("doc_ids", []))
-        if chunk_doc_ids.intersection(doc_ids):
+        if chunk_id in related_chunk_ids:
             expanded.append((chunk_id, score))
         if len(expanded) >= top_k:
             break
@@ -226,7 +296,6 @@ def build_structured_context(config, subgraph, kv_items, top_chunks, chunk_store
             "entity_name": node["name"],
             "entity_type": node.get("type", "Other"),
             "description": node.get("description", ""),
-            "source_doc_ids": node.get("source_doc_ids", []),
         })
     relations = []
     for edge in subgraph.get("edges", [])[:config.max_context_relations]:
@@ -235,14 +304,12 @@ def build_structured_context(config, subgraph, kv_items, top_chunks, chunk_store
             "target": edge["target"],
             "keywords": edge.get("keywords", []),
             "description": edge.get("description", ""),
-            "source_doc_ids": edge.get("source_doc_ids", []),
         })
     facts = []
     for item in kv_items[:config.max_context_facts]:
         facts.append({
             "key": item.get("key", []),
             "value": item.get("value", ""),
-            "source_doc_ids": item.get("source_doc_ids", []),
         })
     chunks = []
     references = []
@@ -254,9 +321,7 @@ def build_structured_context(config, subgraph, kv_items, top_chunks, chunk_store
         title = doc_ids[0] if doc_ids else chunk_id
         chunks.append({
             "reference_id": reference_id,
-            "chunk_id": chunk_id,
             "score": round(score, 4),
-            "doc_ids": doc_ids,
             "content": chunk.get("content", ""),
         })
         references.append(f"[{reference_id}] {title}")
@@ -305,8 +370,19 @@ Reference Document List:
 
 # ---------- public API ----------
 
-def retrieve(config, query, query_result, mode=None):
-    """Pure retrieval: vector scoring + KG traversal + context assembly.
+def retrieve(config, query, query_result):
+    """KG retrieval (paper's hybrid mode): entity/relation VDB + source chunks.
+
+    Always performs KG-based retrieval:
+    1. Score entities and relations via embedding cosine similarity
+    2. Build seed nodes from top relations, entities, and keywords
+    3. Expand subgraph via multi-hop traversal
+    4. Find entity/relation source chunks via doc_id metadata
+    5. Assemble structured context
+
+    Direct chunk VDB top-k is NOT included here (that is the job of
+    lightrag_vector_enrich PostRetrieval, which together with this
+    function implements the paper's "mix" mode).
 
     Parameters
     ----------
@@ -314,29 +390,26 @@ def retrieve(config, query, query_result, mode=None):
     query : str
     query_result : dict
         Output of query_module.run() containing keywords, retrieval_query, query_vec.
-    mode : str | None
-        Overrides config.retrieval_mode when set.
 
     Returns
     -------
     dict with entities, chunks, relations, subgraph, facts, raw_context, references, context_chunks.
     """
-    retrieval_mode = mode or config.retrieval_mode
     keywords = query_result["keywords"]
     query_vec = query_result["query_vec"]
 
-    chunk_vector_store = VectorStore("chunks")
-    entity_vector_store = VectorStore("entities")
-    relation_vector_store = VectorStore("relations")
-    chunk_store = ChunkStore()
-    kv_items = KVStore().data
-    graph = GraphStore().load()
+    base_dir = getattr(config, "working_dir", "./exp_data")
+    chunk_vector_store = VectorStore.get("chunks", base_dir=base_dir)
+    entity_vector_store = VectorStore.get("entities", base_dir=base_dir)
+    relation_vector_store = VectorStore.get("relationships", base_dir=base_dir)
+    chunk_store = _get_chunk_store(base_dir)
+    kv_items = _get_kv_store(base_dir).data
+    graph = _get_graph_store(base_dir).load()
 
     chunk_scores = score_vectors(query_vec, chunk_vector_store.vectors)
     entity_scores = score_vectors(query_vec, entity_vector_store.vectors)
     relation_scores = score_vectors(query_vec, relation_vector_store.vectors)
 
-    top_chunks = chunk_scores[:config.top_k_chunks]
     top_entities = entity_scores[:config.top_k_entities]
     top_relations = relation_scores[:config.top_k_relations]
 
@@ -345,37 +418,30 @@ def retrieve(config, query, query_result, mode=None):
         keywords["low_level_keywords"] + keywords["high_level_keywords"],
     )
 
-    if retrieval_mode == "chunk":
-        seed_nodes = get_seed_nodes_from_chunks(graph, chunk_store, top_chunks)
-    else:
-        seed_nodes = get_seed_nodes(top_relations)
-        seed_nodes.update(entity_id for entity_id, _ in top_entities)
-        seed_nodes.update(keyword_seed_nodes)
-        if not seed_nodes:
-            seed_nodes = get_seed_nodes_from_chunks(graph, chunk_store, top_chunks)
+    seed_nodes = get_seed_nodes(top_relations)
+    seed_nodes.update(entity_id for entity_id, _ in top_entities)
+    seed_nodes.update(keyword_seed_nodes)
+    if not seed_nodes:
+        seed_nodes = get_seed_nodes_from_chunks(graph, chunk_store,
+                                                chunk_scores[:config.top_k_chunks])
 
     subgraph = multi_hop_expand(
         graph, seed_nodes, hops=config.subgraph_hops, max_nodes=config.max_subgraph_nodes,
     )
 
-    if retrieval_mode == "graph":
-        top_chunks = []
-    elif retrieval_mode == "chunk":
-        top_relations = []
-
     subgraph = filter_subgraph(subgraph, top_relations, max_edges=config.max_subgraph_edges)
     related_doc_ids = collect_related_doc_ids(
-        subgraph, top_entities, top_relations, chunk_store, top_chunks,
+        subgraph, top_entities, top_relations, chunk_store, [],
     )
     graph_context_chunks = expand_chunks_with_graph_context(
         chunk_scores, chunk_store, related_doc_ids, config.max_context_chunks + 2,
     )
-    top_chunks = dedupe_scored_items(top_chunks + graph_context_chunks, config.top_k_chunks)
+    top_chunks = dedupe_scored_items(graph_context_chunks, config.top_k_chunks)
     selected_kv = select_kv_items(kv_items, subgraph, top_chunks, chunk_store, config.max_context_facts)
     structured_context = build_structured_context(config, subgraph, selected_kv, top_chunks, chunk_store)
 
     return {
-        "mode": retrieval_mode,
+        "mode": "graph",
         "query": query,
         "keywords": keywords,
         "entities": top_entities,
@@ -390,17 +456,25 @@ def retrieve(config, query, query_result, mode=None):
     }
 
 
-def run(config, query, mode=None):
-    """Full pipeline: query -> retrieve -> rerank -> generate (backward compat)."""
-    query_result = query_module.run(config, query)
-    retrieval_result = retrieve(config, query, query_result, mode=mode)
-    compressed = reranking_module.run(config, query, retrieval_result["raw_context"])
-    answer = generation_module.run(config, query, retrieval_result["raw_context"], compressed)
+def run(config, query, mode=None):  # noqa: D401  -- intentional stub
+    """REMOVED -- legacy end-to-end LightRAG pipeline runner.
 
-    result = {
-        **retrieval_result,
-        "context": compressed,
-        "answer": answer,
-    }
-    save("./exp_data/retrieval.json", result)
-    return result
+    Not reached by any active pipeline.  The OminiRAG runtime invokes
+    :func:`retrieve` (which remains alive) directly via
+    ``lightrag_langgraph.adapters.LightRAGRetrieval`` and assembles the
+    rest of the pipeline (query expansion, post-retrieval, answer
+    generation) through the LangGraph builder in
+    ``lightrag_langgraph.main_pipeline.build_query_graph``.
+
+    The function body has been intentionally replaced with a hard
+    ``RuntimeError``.  Importing this module still works (so any caller
+    that only references :func:`retrieve` is fine), but invoking
+    :func:`run` fails loudly with a clear migration message.
+    """
+    raise RuntimeError(
+        "lightrag_core_simplified.src.modules.retrieval_module.run is "
+        "REMOVED.  Use lightrag_langgraph.main_pipeline.build_query_graph "
+        "with the LightRAG* adapters from lightrag_langgraph.adapters.  "
+        "This call is a bug: nothing in the active pipeline should reach "
+        "this function."
+    )

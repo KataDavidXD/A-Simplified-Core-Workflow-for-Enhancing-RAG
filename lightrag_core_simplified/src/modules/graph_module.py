@@ -163,11 +163,37 @@ def _summarize_description(client, config, description_type, description_name, d
         description_name=description_name,
         description_list=description_list,
     )
+    from rag_contracts.llm_helpers import default_max_tokens, extract_content_or_raise
     response = client.chat.completions.create(
         model=config.llm_model,
         messages=[{"role": "user", "content": prompt}],
+        max_tokens=default_max_tokens(),
     )
-    return response.choices[0].message.content.strip() or cleaned[0]
+    try:
+        return extract_content_or_raise(
+            response,
+            stage="lightrag.graph.summarise_descriptions",
+            model=config.llm_model,
+            prompt_excerpt=prompt,
+        )
+    except RuntimeError:
+        # Description summarisation can legitimately fall back to the
+        # first cleaned description when the LLM yields nothing usable;
+        # the upstream caller already treats this as best-effort, so we
+        # log via FailureTracker rather than aborting the whole graph
+        # build for one entity.
+        from rag_contracts.failure_tracker import get_tracker
+        import logging
+        logging.getLogger(__name__).warning(
+            "graph_module: description summary empty; using first cleaned "
+            "description for entity=%r", description_name,
+        )
+        get_tracker().record(
+            stage="lightrag.graph.summarise_descriptions",
+            error=RuntimeError("empty description summary"),
+            extra={"description_name": description_name},
+        )
+        return cleaned[0]
 
 
 def run(config, chunks):
@@ -181,18 +207,23 @@ def run(config, chunks):
         client = get_llm_client(config)
 
         for chunk_id, chunk in chunks.items():
+            from rag_contracts.llm_helpers import default_max_tokens, extract_content_or_raise
+            extract_prompt = INDEX_EXTRACTION_PROMPT.format(
+                entity_types=", ".join(GRAPH_ENTITY_TYPES),
+                input_text=chunk["content"],
+            )
             res = client.chat.completions.create(
                 model=config.llm_model,
-                messages=[{
-                    "role": "user",
-                    "content": INDEX_EXTRACTION_PROMPT.format(
-                        entity_types=", ".join(GRAPH_ENTITY_TYPES),
-                        input_text=chunk["content"],
-                    ),
-                }]
+                messages=[{"role": "user", "content": extract_prompt}],
+                max_tokens=default_max_tokens(),
             )
 
-            data = safe_json(res.choices[0].message.content)
+            data = safe_json(extract_content_or_raise(
+                res,
+                stage="lightrag.graph.extract_entities",
+                model=config.llm_model,
+                prompt_excerpt=extract_prompt,
+            ))
 
             for entity in data.get("entities", []):
                 name = _normalize_name(entity.get("name", ""))

@@ -13,7 +13,15 @@ Provider = Literal["openai", "local"]
 
 @dataclass
 class Config:
-    provider: Provider = "local"
+    # Default flipped from "local" to "openai" per OminiRAG project policy:
+    # no local-chat-LLM endpoint is run in this deployment.  All chat goes
+    # through the remote OpenRouter base URL configured in OminiRAG/.env
+    # (LLM_BASE_URL + LLM_API_KEY).  Local services are limited to the
+    # Qwen3-Embedding-0.6B vLLM (:8001) and the Self-RAG vLLM (:8002) -- both
+    # configured explicitly by their respective adapters.  Constructing
+    # Config(provider="local") will resolve to 127.0.0.1:18888 / :18889,
+    # which are NOT running and produce connection-refused errors.
+    provider: Provider = "openai"
 
     llm_base_url: str = field(init=False)
     embedding_base_url: str = field(init=False)
@@ -24,20 +32,42 @@ class Config:
     llm_model: str = field(init=False)
     embedding_model: str = field(init=False)
 
+    working_dir: str = "./exp_data"
+
     chunk_size: int = 1200
     chunk_overlap: int = 100
 
     retrieval_mode: str = "hybrid"
-    top_k_chunks: int = 8
-    top_k_entities: int = 10
-    top_k_relations: int = 8
-    max_subgraph_nodes: int = 40
-    max_subgraph_edges: int = 30
-    max_context_chunks: int = 5
-    max_context_entities: int = 25
-    max_context_relations: int = 25
-    max_context_facts: int = 8
-    subgraph_hops: int = 3
+    # Defaults aligned to LightRAG official constants
+    # (lightrag/constants.py: DEFAULT_TOP_K=40, DEFAULT_CHUNK_TOP_K=20,
+    # DEFAULT_RELATED_CHUNK_NUMBER=5) on 2026-05-14.
+    #
+    # Old OminiRAG defaults (top_k_entities=10, top_k_relations=8,
+    # top_k_chunks=8) were ~4-5x SMALLER than paper, which directly caused
+    # the V3 demo's pure-KG silent-failure symptoms: a small top-K KG
+    # subgraph produced an equally small ``related_chunk_ids`` set, so
+    # ``expand_chunks_with_graph_context``'s intersection with the
+    # chunk_scores VDB came back empty for any query whose answer chunk
+    # was not adjacent to a top-10 entity/relation.  Bumping to paper
+    # canonical values restores the recall behaviour the LightRAG paper
+    # reports for hybrid-mode chunk surfacing.  The KG-filter logic
+    # itself is unchanged -- this is purely an input-size knob.
+    top_k_chunks: int = 20
+    top_k_entities: int = 40
+    top_k_relations: int = 40
+    # The subgraph caps must be big enough that 2-hop expansion from a
+    # 40-entity-seed start does not get truncated below paper recall.
+    # 40 entity seeds + the source/target endpoints of 40 top relations
+    # already gives ~80-120 seed nodes before any hop, so the old
+    # max_subgraph_nodes=40 / max_subgraph_edges=30 caps were the
+    # true bottleneck for paper-defaults retrieval.
+    max_subgraph_nodes: int = 120
+    max_subgraph_edges: int = 80
+    max_context_chunks: int = 10
+    max_context_entities: int = 40
+    max_context_relations: int = 40
+    max_context_facts: int = 12
+    subgraph_hops: int = 2
 
     def __post_init__(self):
         if self.provider == "local":
