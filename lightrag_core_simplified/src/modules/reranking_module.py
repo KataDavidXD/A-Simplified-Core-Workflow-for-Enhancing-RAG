@@ -1,33 +1,50 @@
-"""REMOVED -- legacy chunk vector enrichment as post-retrieval.
+"""Context compression through the injectable completion boundary."""
 
-This module is no longer reached by any active pipeline.  The current
-"mix"-mode chunk VDB search is implemented by
-``lightrag_langgraph.adapters.LightRAGVectorEnrich`` (PostRetrieval),
-which manages its own cache via ``ominirag_wtb.vdb_cache`` and uses
-``numpy.ndarray`` float32 matrices instead of Python ``list[float]``
-(8x more compact, with FIFO eviction).
-
-The function bodies have been intentionally replaced with a hard
-``RuntimeError``: importing the module still works (so legacy scripts
-that only inspect it do not crash at import time), but invoking
-:func:`run` or :func:`score_vectors` fails loudly with a clear
-migration message.
-"""
+from ..completion import OpenAICompletionGateway, complete_text
+from ..llm import get_llm_client
+from ..prompt_templates import CONTEXT_COMPRESSION_PROMPT
 
 
-_REMOVED_MSG = (
-    "lightrag_core_simplified.src.modules.reranking_module is REMOVED. "
-    "Use lightrag_langgraph.adapters.LightRAGVectorEnrich instead "
-    "(backed by ominirag_wtb.vdb_cache).  This call is a bug: nothing in "
-    "the active pipeline should reach this function."
-)
+def compress_context(
+    config,
+    client,
+    query,
+    context,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+):
+    prompt = CONTEXT_COMPRESSION_PROMPT.format(
+        query=query,
+        context=context,
+    )
+    gateway = completion_gateway or OpenAICompletionGateway(client)
+    return complete_text(
+        gateway,
+        model=config.llm_model,
+        messages=[{"role": "user", "content": prompt}],
+        stage="lightrag.reranking.compress_context",
+        temperature=0.0,
+        failure_reporter=failure_reporter,
+    )
 
 
-def score_vectors(query_vec, vectors):  # noqa: D401  -- intentional stub
-    """REMOVED -- raises ``RuntimeError`` on invocation."""
-    raise RuntimeError(_REMOVED_MSG)
+def run(
+    config,
+    query,
+    raw_context,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+):
+    """Compress structured retrieval context into a focused evidence brief."""
 
-
-def run(config, query, top_k=8):  # noqa: D401  -- intentional stub
-    """REMOVED -- raises ``RuntimeError`` on invocation."""
-    raise RuntimeError(_REMOVED_MSG)
+    client = None if completion_gateway is not None else get_llm_client(config)
+    return compress_context(
+        config,
+        client,
+        query,
+        raw_context,
+        completion_gateway=completion_gateway,
+        failure_reporter=failure_reporter,
+    )

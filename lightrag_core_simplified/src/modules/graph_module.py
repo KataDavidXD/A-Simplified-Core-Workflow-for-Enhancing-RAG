@@ -1,16 +1,17 @@
 import json
 
-from ..llm import get_llm_client
 from lightrag.utils import normalize_extracted_info
 
+from ..completion import OpenAICompletionGateway, complete_text
+from ..llm import get_llm_client
 from ..prompt_templates import (
     GRAPH_ENTITY_TYPES,
     INDEX_EXTRACTION_PROMPT,
     build_description_summary_prompt,
 )
-from ..utils.json_file import save
 from ..store.graph_store import GraphStore
 from ..store.kv_store import KVStore
+from ..utils.json_file import save
 from ..utils.json_parser import safe_json
 
 
@@ -146,7 +147,16 @@ def _apply_description_if_no_summary_needed(current, merged):
     return merged
 
 
-def _summarize_description(client, config, description_type, description_name, descriptions):
+def _summarize_description(
+    client,
+    config,
+    description_type,
+    description_name,
+    descriptions,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+):
     cleaned = [item.strip() for item in descriptions if str(item).strip()]
     if not cleaned:
         return ""
@@ -163,40 +173,18 @@ def _summarize_description(client, config, description_type, description_name, d
         description_name=description_name,
         description_list=description_list,
     )
-    from rag_contracts.llm_helpers import default_max_tokens, extract_content_or_raise
-    response = client.chat.completions.create(
+    gateway = completion_gateway or OpenAICompletionGateway(client)
+    return complete_text(
+        gateway,
         model=config.llm_model,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=default_max_tokens(),
+        stage="lightrag.graph.summarise_descriptions",
+        failure_reporter=failure_reporter,
+        failure_extra={"description_name": description_name},
     )
-    try:
-        return extract_content_or_raise(
-            response,
-            stage="lightrag.graph.summarise_descriptions",
-            model=config.llm_model,
-            prompt_excerpt=prompt,
-        )
-    except RuntimeError:
-        # Description summarisation can legitimately fall back to the
-        # first cleaned description when the LLM yields nothing usable;
-        # the upstream caller already treats this as best-effort, so we
-        # log via FailureTracker rather than aborting the whole graph
-        # build for one entity.
-        from rag_contracts.failure_tracker import get_tracker
-        import logging
-        logging.getLogger(__name__).warning(
-            "graph_module: description summary empty; using first cleaned "
-            "description for entity=%r", description_name,
-        )
-        get_tracker().record(
-            stage="lightrag.graph.summarise_descriptions",
-            error=RuntimeError("empty description summary"),
-            extra={"description_name": description_name},
-        )
-        return cleaned[0]
 
 
-def run(config, chunks):
+def run(config, chunks, *, completion_gateway=None, failure_reporter=None):
     graph_store = GraphStore()
     changed_entities = set()
     changed_relations = set()
@@ -204,26 +192,23 @@ def run(config, chunks):
     summary_relations = set()
 
     if chunks:
-        client = get_llm_client(config)
+        client = None if completion_gateway is not None else get_llm_client(config)
+        gateway = completion_gateway or OpenAICompletionGateway(client)
 
         for chunk_id, chunk in chunks.items():
-            from rag_contracts.llm_helpers import default_max_tokens, extract_content_or_raise
             extract_prompt = INDEX_EXTRACTION_PROMPT.format(
                 entity_types=", ".join(GRAPH_ENTITY_TYPES),
                 input_text=chunk["content"],
             )
-            res = client.chat.completions.create(
+            content = complete_text(
+                gateway,
                 model=config.llm_model,
                 messages=[{"role": "user", "content": extract_prompt}],
-                max_tokens=default_max_tokens(),
-            )
-
-            data = safe_json(extract_content_or_raise(
-                res,
                 stage="lightrag.graph.extract_entities",
-                model=config.llm_model,
-                prompt_excerpt=extract_prompt,
-            ))
+                failure_reporter=failure_reporter,
+                failure_extra={"chunk_id": chunk_id},
+            )
+            data = safe_json(content)
 
             for entity in data.get("entities", []):
                 name = _normalize_name(entity.get("name", ""))
@@ -297,6 +282,8 @@ def run(config, chunks):
                 "Entity",
                 entity["name"],
                 entity.get("description_list", []),
+                completion_gateway=gateway,
+                failure_reporter=failure_reporter,
             )
             graph_store.upsert_node(key, entity)
 
@@ -309,6 +296,8 @@ def run(config, chunks):
                 "Relation",
                 relation_name,
                 relation.get("description_list", []),
+                completion_gateway=gateway,
+                failure_reporter=failure_reporter,
             )
             graph_store.upsert_edge(key[0], key[1], relation)
 

@@ -1,15 +1,4 @@
-"""REMOVED -- standalone LightRAG CLI entry point.
-
-The OminiRAG project no longer drives LightRAG through this script.
-Production runs go through the LangGraph builder in
-:mod:`lightrag_langgraph.main_pipeline` plus the LightRAG* adapters in
-:mod:`lightrag_langgraph.adapters`, scheduled by ``ominirag_wtb`` /
-AG-UCT.
-
-The :func:`run` entry point and the ``__main__`` block now raise
-``RuntimeError`` immediately.  Importing the module is still safe so
-that any external tool that only inspects it does not crash.
-"""
+"""Standalone runner for the simplified LightRAG query workflow."""
 
 import asyncio
 import json
@@ -32,13 +21,27 @@ DATA_PATHS = [
 
 OUTPUT_DIR = BASE_DIR / "exp_data"
 MAX_RECORDS = 1
-DEFAULT_MODE = "hybrid"
+DEFAULT_MODE = "graph"
 
 
-def build_graph(config):
+def build_graph(
+    config,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+    embedding_client=None,
+):
     g = StateGraph(dict)
 
-    g.add_node("retrieval", build_node(config))
+    g.add_node(
+        "retrieval",
+        build_node(
+            config,
+            completion_gateway=completion_gateway,
+            failure_reporter=failure_reporter,
+            embedding_client=embedding_client,
+        ),
+    )
 
     g.set_entry_point("retrieval")
     g.add_edge("retrieval", END)
@@ -125,22 +128,50 @@ async def run_experiment_for_file(query_graph, data_path: Path, mode: str, outpu
     print(f"\n✅ Results saved to {output_path}")
 
 
-async def run():  # noqa: D401  -- intentional stub
-    """REMOVED -- raises ``RuntimeError`` on invocation.
+async def run(
+    *,
+    config=None,
+    data_paths=None,
+    output_dir=None,
+    max_records=MAX_RECORDS,
+    mode=DEFAULT_MODE,
+    completion_gateway=None,
+    failure_reporter=None,
+    embedding_client=None,
+):
+    """Run the local JSONL experiment with explicit injectable resources."""
 
-    See module docstring.  Use ``ominirag_wtb`` / AG-UCT with the
-    LangGraph pipeline in :mod:`lightrag_langgraph.main_pipeline`.
-    """
-    raise RuntimeError(
-        "lightrag_core_simplified.src.main_query.run is REMOVED.  Use "
-        "the LangGraph pipeline in lightrag_langgraph.main_pipeline "
-        "driven by ominirag_wtb / AG-UCT instead."
+    resolved_paths = tuple(DATA_PATHS if data_paths is None else data_paths)
+    missing_files = [path for path in resolved_paths if not Path(path).exists()]
+    if missing_files:
+        missing_text = "\n".join(str(path) for path in missing_files)
+        raise FileNotFoundError(f"Missing dataset files:\n{missing_text}")
+
+    resolved_output = Path(OUTPUT_DIR if output_dir is None else output_dir)
+    resolved_output.mkdir(parents=True, exist_ok=True)
+
+    if config is None:
+        provider = os.getenv("RAG_PROVIDER", "openai").strip().lower()
+        config = Config(provider=provider)
+
+    query_graph = build_graph(
+        config,
+        completion_gateway=completion_gateway,
+        failure_reporter=failure_reporter,
+        embedding_client=embedding_client,
     )
+
+    for raw_path in resolved_paths:
+        data_path = Path(raw_path)
+        output_path = resolved_output / f"results_{data_path.stem}.jsonl"
+        await run_experiment_for_file(
+            query_graph=query_graph,
+            data_path=data_path,
+            mode=mode,
+            output_path=output_path,
+            max_records=max_records,
+        )
 
 
 if __name__ == "__main__":
-    raise SystemExit(
-        "lightrag_core_simplified.src.main_query is REMOVED.  Use the "
-        "LangGraph pipeline in lightrag_langgraph.main_pipeline driven "
-        "by ominirag_wtb / AG-UCT instead."
-    )
+    asyncio.run(run())

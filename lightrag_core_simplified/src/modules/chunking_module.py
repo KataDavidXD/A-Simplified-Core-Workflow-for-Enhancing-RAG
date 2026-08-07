@@ -1,5 +1,6 @@
-from lightrag.operate import chunking_by_token_size
+from lightrag.chunker.token_size import chunking_by_token_size
 from lightrag.utils import TiktokenTokenizer, compute_mdhash_id
+
 from ..store.chunk_store import ChunkStore
 
 

@@ -1,31 +1,31 @@
-"""Query expansion via LLM-based keyword extraction.
+"""Query expansion via an injectable completion boundary."""
 
-Separated from retrieval_module to conform to the rag_contracts Query protocol.
-
-LLM calls funnel through ``rag_contracts.llm_helpers`` so max_tokens is
-centrally configured (``OMINIRAG_LLM_MAX_TOKENS``, default 16384) and
-empty/length-truncated responses raise loudly instead of silently
-producing an empty-keyword dict.
-"""
-
-from ..llm import get_llm_client, get_embedding_client
+from ..completion import OpenAICompletionGateway, complete_text
+from ..llm import get_embedding_client, get_llm_client
 from ..prompt_templates import build_keywords_extraction_prompt
 from ..utils.json_parser import safe_json
 
 
-def extract_keywords(config, client, query):
-    from rag_contracts.llm_helpers import safe_chat_complete_with_retry
-
+def extract_keywords(
+    config,
+    client,
+    query,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+):
     prompt = build_keywords_extraction_prompt(
         query=query,
         language="the same language as the user query",
     )
-    content = safe_chat_complete_with_retry(
-        client,
+    gateway = completion_gateway or OpenAICompletionGateway(client)
+    content = complete_text(
+        gateway,
         model=config.llm_model,
         messages=[{"role": "user", "content": prompt}],
         stage="lightrag.query.extract_keywords",
         temperature=0.0,
+        failure_reporter=failure_reporter,
     )
     parsed = safe_json(content)
     high_level = parsed.get("high_level_keywords", []) or []
@@ -50,11 +50,24 @@ def embed_query(config, embed_client, retrieval_query):
     ).data[0].embedding
 
 
-def run(config, query):
+def run(
+    config,
+    query,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+    embedding_client=None,
+):
     """Full query expansion: keywords + composite query string + query vector."""
-    llm_client = get_llm_client(config)
-    embed_client = get_embedding_client(config)
-    keywords = extract_keywords(config, llm_client, query)
+    llm_client = None if completion_gateway is not None else get_llm_client(config)
+    embed_client = embedding_client or get_embedding_client(config)
+    keywords = extract_keywords(
+        config,
+        llm_client,
+        query,
+        completion_gateway=completion_gateway,
+        failure_reporter=failure_reporter,
+    )
     retrieval_query = build_retrieval_query(query, keywords)
     query_vec = embed_query(config, embed_client, retrieval_query)
     return {

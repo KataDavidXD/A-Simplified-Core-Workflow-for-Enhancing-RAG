@@ -6,7 +6,6 @@ query_module, reranking_module, and generation_module respectively.
 """
 
 import json
-import math
 
 import numpy as np
 
@@ -15,8 +14,7 @@ from ..store.graph_store import GraphStore
 from ..store.kv_store import KVStore
 from ..store.vector_store import VectorStore
 from ..utils.json_file import save
-
-from . import query_module, reranking_module, generation_module
+from . import generation_module, query_module, reranking_module
 
 _chunk_store_cache: dict[str, ChunkStore] = {}
 _kv_store_cache: dict[str, KVStore] = {}
@@ -456,25 +454,58 @@ def retrieve(config, query, query_result):
     }
 
 
-def run(config, query, mode=None):  # noqa: D401  -- intentional stub
-    """REMOVED -- legacy end-to-end LightRAG pipeline runner.
+def run(
+    config,
+    query,
+    mode=None,
+    *,
+    completion_gateway=None,
+    failure_reporter=None,
+    embedding_client=None,
+    result_path=None,
+):
+    """Run query -> KG retrieval -> compression -> answer generation.
 
-    Not reached by any active pipeline.  The OminiRAG runtime invokes
-    :func:`retrieve` (which remains alive) directly via
-    ``lightrag_langgraph.adapters.LightRAGRetrieval`` and assembles the
-    rest of the pipeline (query expansion, post-retrieval, answer
-    generation) through the LangGraph builder in
-    ``lightrag_langgraph.main_pipeline.build_query_graph``.
-
-    The function body has been intentionally replaced with a hard
-    ``RuntimeError``.  Importing this module still works (so any caller
-    that only references :func:`retrieve` is fine), but invoking
-    :func:`run` fails loudly with a clear migration message.
+    The standalone simplified workflow owns only the graph retrieval path.
+    The main OminiRAG runtime composes optional vector enrichment separately.
+    Provider and embedding clients can be injected for isolated environments
+    and tests; no failure is replaced by an empty answer.
     """
-    raise RuntimeError(
-        "lightrag_core_simplified.src.modules.retrieval_module.run is "
-        "REMOVED.  Use lightrag_langgraph.main_pipeline.build_query_graph "
-        "with the LightRAG* adapters from lightrag_langgraph.adapters.  "
-        "This call is a bug: nothing in the active pipeline should reach "
-        "this function."
+
+    if mode not in (None, "graph"):
+        raise ValueError(
+            "standalone LightRAG supports mode='graph' only; compose "
+            "lightrag_vector_enrich in OminiRAG for graph+vector retrieval"
+        )
+
+    query_result = query_module.run(
+        config,
+        query,
+        completion_gateway=completion_gateway,
+        failure_reporter=failure_reporter,
+        embedding_client=embedding_client,
     )
+    retrieval_result = retrieve(config, query, query_result)
+    compressed = reranking_module.run(
+        config,
+        query,
+        retrieval_result["raw_context"],
+        completion_gateway=completion_gateway,
+        failure_reporter=failure_reporter,
+    )
+    answer = generation_module.run(
+        config,
+        query,
+        compressed,
+        completion_gateway=completion_gateway,
+        failure_reporter=failure_reporter,
+    )
+
+    result = {
+        **retrieval_result,
+        "context": compressed,
+        "answer": answer,
+    }
+    if result_path is not None:
+        save(str(result_path), result)
+    return result
