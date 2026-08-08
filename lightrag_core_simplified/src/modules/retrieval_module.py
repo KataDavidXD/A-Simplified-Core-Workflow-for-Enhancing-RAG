@@ -467,7 +467,7 @@ def run(
     """Run query -> KG retrieval -> compression -> answer generation.
 
     The standalone simplified workflow owns only the graph retrieval path.
-    The main OminiRAG runtime composes optional vector enrichment separately.
+    The main RAGSpace runtime composes optional vector enrichment separately.
     Provider and embedding clients can be injected for isolated environments
     and tests; no failure is replaced by an empty answer.
     """
@@ -475,7 +475,7 @@ def run(
     if mode not in (None, "graph"):
         raise ValueError(
             "standalone LightRAG supports mode='graph' only; compose "
-            "lightrag_vector_enrich in OminiRAG for graph+vector retrieval"
+            "lightrag_vector_enrich in RAGSpace for graph+vector retrieval"
         )
 
     query_result = query_module.run(

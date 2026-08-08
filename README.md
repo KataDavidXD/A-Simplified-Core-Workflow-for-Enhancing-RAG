@@ -37,7 +37,7 @@ Download the example data, build the index, and query it:
 ```
 
 The standalone query command runs the simplified graph-retrieval path. The
-main OminiRAG runtime composes `lightrag_vector_enrich` separately when the
+main RAGSpace runtime composes `lightrag_vector_enrich` separately when the
 search configuration requests graph-plus-vector retrieval. Both paths require
 a prepared index and explicit provider/embedding configuration; installation
 and import tests do not constitute a real corpus/model E2E.

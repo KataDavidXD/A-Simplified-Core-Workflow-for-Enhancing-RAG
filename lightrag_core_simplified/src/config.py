@@ -1,8 +1,9 @@
-from dataclasses import dataclass, field
-from typing import Literal
-from dotenv import load_dotenv
-from pathlib import Path
 import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -13,9 +14,9 @@ Provider = Literal["openai", "local"]
 
 @dataclass
 class Config:
-    # Default flipped from "local" to "openai" per OminiRAG project policy:
+    # Default flipped from "local" to "openai" per RAGSpace project policy:
     # no local-chat-LLM endpoint is run in this deployment.  All chat goes
-    # through the remote OpenRouter base URL configured in OminiRAG/.env
+    # through the remote OpenRouter base URL configured in RAGSpace/.env
     # (LLM_BASE_URL + LLM_API_KEY).  Local services are limited to the
     # Qwen3-Embedding-0.6B vLLM (:8001) and the Self-RAG vLLM (:8002) -- both
     # configured explicitly by their respective adapters.  Constructing
@@ -42,7 +43,7 @@ class Config:
     # (lightrag/constants.py: DEFAULT_TOP_K=40, DEFAULT_CHUNK_TOP_K=20,
     # DEFAULT_RELATED_CHUNK_NUMBER=5) on 2026-05-14.
     #
-    # Old OminiRAG defaults (top_k_entities=10, top_k_relations=8,
+    # Old RAGSpace defaults (top_k_entities=10, top_k_relations=8,
     # top_k_chunks=8) were ~4-5x SMALLER than paper, which directly caused
     # the V3 demo's pure-KG silent-failure symptoms: a small top-K KG
     # subgraph produced an equally small ``related_chunk_ids`` set, so
